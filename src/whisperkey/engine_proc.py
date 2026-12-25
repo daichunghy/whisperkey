@@ -72,6 +72,30 @@ def _join_worker(proc) -> None:
         proc.join(timeout=2.0)
 
 
+def _stop_starting_worker(proc, conn) -> None:
+    """Abort a worker that has not finished loading yet without waiting for a clean exit."""
+    if conn is not None:
+        try:
+            conn.send(("quit",))
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+    if proc is not None:
+        if proc.is_alive():
+            proc.terminate()
+        proc.join(timeout=1.0)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=1.0)
+
+
+class _StartCancelled(RuntimeError):
+    """Raised internally when unload() or close() cancels an in-flight start()."""
+
+
 class EngineProxy:
     """Manages the child process: starts it on demand, ends it when idle."""
 
@@ -83,6 +107,11 @@ class EngineProxy:
         self._backend = "idle"
         self._cpu_fallback = False
         self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._starting_proc: mp.Process | None = None
+        self._starting_conn = None
+        self._cancel_gen = 0
+        self._closed = False
         self._last_use = 0.0
         self._stop = threading.Event()
         threading.Thread(target=self._idle_watch, daemon=True).start()
@@ -97,6 +126,24 @@ class EngineProxy:
     def backend(self) -> str:
         return self._backend if self.loaded else "idle"
 
+    def _is_cancelled(self, gen: int) -> bool:
+        with self._state_lock:
+            return self._closed or self._cancel_gen != gen
+
+    def _cancel_starting(self, *, closing: bool = False) -> tuple[bool, bool]:
+        with self._state_lock:
+            self._cancel_gen += 1
+            if closing:
+                self._closed = True
+            proc, conn = self._starting_proc, self._starting_conn
+            self._starting_proc = None
+            self._starting_conn = None
+            had_ready = self._proc is not None
+        if proc is not None or conn is not None:
+            _stop_starting_worker(proc, conn)
+            return True, had_ready
+        return False, had_ready
+
     # -- lifecycle
 
     def start(self) -> None:
@@ -105,6 +152,10 @@ class EngineProxy:
             if self.loaded:
                 self._last_use = time.time()
                 return
+            with self._state_lock:
+                if self._closed:
+                    return
+                gen = self._cancel_gen
             self._teardown()
             parent, child = mp.Pipe()
             cfg_dict = asdict(self.cfg)
@@ -114,16 +165,37 @@ class EngineProxy:
                 target=_worker, args=(child, cfg_dict),
                 name="whisperkey-engine", daemon=True,
             )
+            with self._state_lock:
+                if self._closed or self._cancel_gen != gen:
+                    parent.close()
+                    child.close()
+                    return
+                self._starting_proc = proc
+                self._starting_conn = parent
             proc.start()
             child.close()
+            if self._is_cancelled(gen):
+                self._clear_starting(proc, parent)
+                _stop_starting_worker(proc, parent)
+                return
             try:
-                reply = self._receive(parent, starting_proc=proc)
-            except (EOFError, OSError) as exc:
+                reply = self._receive(parent, starting_proc=proc, cancel_gen=gen)
+            except _StartCancelled:
+                self._clear_starting(proc, parent)
+                return
+            except (EOFError, OSError, ValueError) as exc:
+                self._clear_starting(proc, parent)
+                if self._is_cancelled(gen):
+                    return
                 parent.close()
                 _join_worker(proc)
                 raise RuntimeError(
                     f"the engine process died while loading the model (exit code {proc.exitcode})"
                 ) from exc
+            self._clear_starting(proc, parent)
+            if self._is_cancelled(gen):
+                _stop_starting_worker(proc, parent)
+                return
             kind, payload = reply[:2]
             if kind != "ready":
                 parent.close()
@@ -138,15 +210,28 @@ class EngineProxy:
             # backend here or a fallback to the CPU passes unnoticed
             print(f"[whisperkey] engine up: {payload} (pid {proc.pid})")
 
-    def _receive(self, conn, *, starting_proc=None):
+    def _clear_starting(self, proc, conn) -> None:
+        with self._state_lock:
+            if self._starting_proc is proc:
+                self._starting_proc = None
+            if self._starting_conn is conn:
+                self._starting_conn = None
+
+    def _receive(self, conn, *, starting_proc=None, cancel_gen: int | None = None):
         while True:
             # On Windows the startup pipe can stay open even after the child exits.
             while starting_proc is not None and not conn.poll(0.1):
+                if cancel_gen is not None and self._is_cancelled(cancel_gen):
+                    raise _StartCancelled()
                 if not starting_proc.is_alive():
+                    if cancel_gen is not None and self._is_cancelled(cancel_gen):
+                        raise _StartCancelled()
                     # The child may have sent an error just before it exited.
                     if not conn.poll():
                         raise EOFError("engine exited before sending a reply")
                     break
+            if cancel_gen is not None and self._is_cancelled(cancel_gen):
+                raise _StartCancelled()
             reply = conn.recv()
             if reply[0] == "state":
                 _, kind, message = reply
@@ -158,13 +243,18 @@ class EngineProxy:
                 continue
             if reply[0] != "fallback":
                 return reply
-            # Keep the fallback across idle process restarts.
+            # Keep the fallback across idle process restarts unless startup was cancelled.
+            if cancel_gen is not None and self._is_cancelled(cancel_gen):
+                raise _StartCancelled()
             self._cpu_fallback = True
             self._backend = "cpu/int8"
             print(reply[1])
 
     def start_async(self) -> None:
         """Called when recording starts, so loading overlaps with speech."""
+        with self._state_lock:
+            if self._closed:
+                return
         if self.loaded:
             self._last_use = time.time()
             return
@@ -194,12 +284,24 @@ class EngineProxy:
             self._proc = None
         self._backend = "idle"
 
-    def unload(self) -> None:
-        with self._lock:
+    def _unload(self, *, closing: bool) -> None:
+        cancelled, had_ready = self._cancel_starting(closing=closing)
+        if cancelled and not had_ready:
+            if not closing:
+                print("[whisperkey] engine startup cancelled")
+            return
+        if not self._lock.acquire(blocking=not cancelled):
+            return
+        try:
             if self._proc is None:
                 return
             self._teardown()
+        finally:
+            self._lock.release()
         print("[whisperkey] engine process closed (memory returned)")
+
+    def unload(self) -> None:
+        self._unload(closing=False)
 
     def _idle_watch(self) -> None:
         while not self._stop.wait(5.0):
@@ -214,7 +316,7 @@ class EngineProxy:
 
     def close(self) -> None:
         self._stop.set()
-        self.unload()
+        self._unload(closing=True)
 
     # -- work
 

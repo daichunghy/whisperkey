@@ -378,3 +378,73 @@ def test_start_detects_a_dead_worker_even_when_the_pipe_stays_open(
             parent.recv.assert_called_once_with()
     finally:
         proxy.close()
+
+
+def _slow_loading_worker(conn, _cfg_dict):
+    import time
+
+    conn.send(("state", "downloading", "downloading model 1 MB"))
+    time.sleep(8.0)
+    conn.send(("ready", "cuda/float16"))
+
+
+@pytest.mark.parametrize("action", ["close", "unload"])
+def test_cancel_while_starting_stops_slow_worker_quickly(monkeypatch, capsys, action):
+    import multiprocessing as mp
+    import threading
+    import time
+
+    spawn_ctx = mp.get_context("spawn")
+    monkeypatch.setattr("whisperkey.engine_proc.mp.Pipe", spawn_ctx.Pipe)
+    monkeypatch.setattr(
+        "whisperkey.engine_proc.mp.Process",
+        lambda target, args, **kwargs: spawn_ctx.Process(
+            target=_slow_loading_worker, args=args, **kwargs
+        ),
+    )
+    proxy = EngineProxy(Config(device="cuda", compute_type="float16"))
+    started = threading.Event()
+    proxy.on_state = lambda kind, _msg: started.set() if kind == "downloading" else None
+
+    thread = threading.Thread(target=proxy._start_quiet, daemon=True)
+    thread.start()
+    try:
+        assert started.wait(timeout=5.0)
+        child_proc = proxy._starting_proc
+        assert child_proc is not None and child_proc.is_alive()
+
+        t0 = time.monotonic()
+        getattr(proxy, action)()
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 1.5
+        assert not child_proc.is_alive()
+        thread.join(timeout=2.0)
+        assert not thread.is_alive()
+        assert not proxy.loaded
+        assert not proxy._cpu_fallback
+        out = capsys.readouterr().out
+        assert "could not start the engine" not in out
+        if action == "close":
+            proxy.start_async()
+            assert proxy._starting_proc is None
+    finally:
+        proxy.close()
+
+
+def test_cancelled_start_ignores_late_fallback(monkeypatch):
+    conn = Mock()
+    conn.poll.return_value = True
+    conn.recv.return_value = ("fallback", "[warning] CUDA failed")
+    proc = Mock()
+    proc.is_alive.return_value = True
+    proxy = EngineProxy(Config(device="cuda", compute_type="float16"))
+    try:
+        gen = proxy._cancel_gen
+        proxy._cancel_starting(closing=False)
+        with pytest.raises(RuntimeError):
+            proxy._receive(conn, starting_proc=proc, cancel_gen=gen)
+        assert not proxy._cpu_fallback
+    finally:
+        proxy.close()
+
