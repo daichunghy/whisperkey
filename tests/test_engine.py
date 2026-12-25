@@ -378,3 +378,122 @@ def test_start_detects_a_dead_worker_even_when_the_pipe_stays_open(
             parent.recv.assert_called_once_with()
     finally:
         proxy.close()
+
+
+def _slow_startup_worker(conn, started_q, send_fallback=False, ready_immediately=False):
+    import time
+
+    started_q.put("started")
+    conn.send(("state", "downloading", "downloading model 0 MB"))
+    if send_fallback:
+        conn.send(("fallback", "[warning] CUDA failed"))
+    if not ready_immediately:
+        time.sleep(8.0)
+    conn.send(("ready", "cpu/int8"))
+    while True:
+        try:
+            msg = conn.recv()
+        except (EOFError, OSError):
+            return
+        if msg[0] == "quit":
+            return
+
+
+class _SlowWorkerFactory:
+    def __init__(self, process_cls, started_q, send_fallback=False, ready_after_first=False):
+        self.process_cls = process_cls
+        self.started_q = started_q
+        self.send_fallback = send_fallback
+        self.ready_after_first = ready_after_first
+        self.procs = []
+
+    def __call__(self, target, args, name=None, daemon=None):
+        child_conn = args[0]
+        ready_now = self.ready_after_first and len(self.procs) >= 1
+        proc = self.process_cls(
+            target=_slow_startup_worker,
+            args=(child_conn, self.started_q, self.send_fallback, ready_now),
+            name=name,
+            daemon=daemon,
+        )
+        self.procs.append(proc)
+        return proc
+
+
+@pytest.mark.parametrize("action", ["close", "unload"])
+def test_close_and_unload_stop_a_starting_worker_immediately(monkeypatch, capsys, action):
+    import multiprocessing as mp
+    import threading
+    import time
+
+    started_q = mp.Queue()
+    factory = _SlowWorkerFactory(mp.Process, started_q, ready_after_first=(action == "unload"))
+    monkeypatch.setattr("whisperkey.engine_proc.mp.Process", factory)
+
+    proxy = EngineProxy(Config(device="cuda", compute_type="float16"))
+    try:
+        thread = threading.Thread(target=proxy._start_quiet, daemon=True)
+        thread.start()
+        assert started_q.get(timeout=2.0) == "started"
+        # Let the worker start waiting inside _receive()
+        time.sleep(0.1)
+
+        t0 = time.monotonic()
+        getattr(proxy, action)()
+        elapsed = time.monotonic() - t0
+        thread.join(timeout=2.0)
+
+        assert elapsed < 1.5, f"{action}() took {elapsed:.2f}s"
+        assert len(factory.procs) == 1
+        assert not factory.procs[0].is_alive()
+        assert not proxy.loaded
+        assert not proxy._cpu_fallback
+        out = capsys.readouterr().out
+        assert "could not start the engine" not in out
+
+        if action == "unload":
+            # A subsequent start after unload (e.g. interrupted download) works cleanly.
+            proxy.start()
+            assert len(factory.procs) == 2
+            assert proxy.loaded
+            assert proxy.backend == "cpu/int8"
+    finally:
+        proxy.close()
+        for proc in factory.procs:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=2.0)
+        started_q.close()
+
+
+def test_unload_after_fallback_message_does_not_persist_cpu_fallback(monkeypatch, capsys):
+    parent, child = Mock(), Mock()
+    proc = Mock()
+    proc.pid = 12345
+    proc.is_alive.return_value = True
+    parent.poll.return_value = True
+    parent.recv.side_effect = [("fallback", "[warning] CUDA failed"), ("ready", "cpu/int8")]
+
+    proxy = EngineProxy(Config(device="cuda", compute_type="float16"))
+    try:
+        monkeypatch.setattr("whisperkey.engine_proc.mp.Pipe", lambda: (parent, child))
+        monkeypatch.setattr("whisperkey.engine_proc.mp.Process", Mock(return_value=proc))
+        # Abort startup as soon as the pipe returns the fallback message (before
+        # _receive updates _cpu_fallback / _backend).
+        seq = iter([("fallback", "[warning] CUDA failed"), ("ready", "cpu/int8")])
+
+        def seq_recv():
+            item = next(seq)
+            if item[0] == "fallback":
+                proxy.unload()
+            return item
+
+        parent.recv = seq_recv
+        proxy._start_quiet()
+
+        assert not proxy._cpu_fallback
+        assert proxy.backend == "idle"
+        assert not proxy.loaded
+        assert "could not start the engine" not in capsys.readouterr().out
+    finally:
+        proxy.close()
