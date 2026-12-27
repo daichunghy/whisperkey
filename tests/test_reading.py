@@ -984,3 +984,17 @@ def test_leading_horizontal_rule_and_non_leading_dashes_keep_text():
     # A later chapter starting with --- must not be stripped as front matter.
     later_chapter = "# One\n\nBody.\n\n---\nkey: val\n---\n\nEnd."
     assert "key:" in " ".join(body for _title, body in chapters(later_chapter))
+
+
+def test_common_titles_months_and_spaced_german_abbreviations():
+    assert sentences("She has a Ph.D. in physics.") == ["She has a Ph.D. in physics."]
+    assert sentences("Mt. Everest is high.") == ["Mt. Everest is high."]
+    assert sentences("Capt. Smith and Sra. Gomez met Mme. Curie.") == [
+        "Capt. Smith and Sra. Gomez met Mme. Curie."
+    ]
+    assert sentences("It opened on Jan. 5 in Paris.") == ["It opened on Jan. 5 in Paris."]
+    assert sentences("Das ist d. h. gut.") == ["Das ist d. h. gut."]
+    assert sentences("Das ist z. B. richtig.") == ["Das ist z. B. richtig."]
+    assert sentences("usw. und mehr") == ["usw. und mehr"]
+    # Short month only counts before a number, not at the end of a sentence.
+    assert sentences("See Jan. Then call.") == ["See Jan.", "Then call."]

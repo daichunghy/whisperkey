@@ -384,12 +384,20 @@ def _clean_markup(text: str) -> str:
 
 
 _ABBREVIATIONS = {
-    "e.g.", "i.e.", "etc.", "vs.", "dr.", "mr.", "mrs.", "vb.", "örn.",
+    "e.g.", "i.e.", "etc.", "vs.", "dr.", "mr.", "mrs.", "ms.", "vb.", "örn.",
     "prof.", "jr.", "sr.", "st.", "inc.", "ltd.", "approx.", "fig.",
+    "ph.d.", "mt.", "lt.", "capt.", "sgt.", "col.", "gen.", "rev.",
+    "sra.", "mme.", "usw.", "bzw.", "vgl.", "ca.",
     "doç.", "bkz.", "yy.", "sn.",
 }
 # Like "no.", these also end ordinary sentences, so they only count before a number.
-_NUMBER_ABBREVIATIONS = {"p.", "pp.", "vol.", "ch.", "sec."}
+_NUMBER_ABBREVIATIONS = {
+    "p.", "pp.", "vol.", "ch.", "sec.",
+    "jan.", "feb.", "mar.", "apr.", "jun.", "jul.", "aug.",
+    "sep.", "sept.", "oct.", "nov.", "dec.", "okt.", "dez.",
+}
+# Two-token abbreviations with a space inside (e.g. German "z. B.", "d. h.").
+_SPACED_ABBREVIATIONS = {("z.", "b."), ("d.", "h.")}
 _DOTTED_ABBREVIATION = re.compile(r"(?:[A-Za-z]\.){2,}")
 _CLOSERS = "\"'”’)]}"
 
@@ -402,7 +410,8 @@ def sentences(text: str) -> list[str]:
     # A line break still ends a sentence, even after an abbreviation.
     for line in text.splitlines():
         start = 0
-        for token in re.finditer(r"\S+", line):
+        tokens = list(re.finditer(r"\S+", line))
+        for idx, token in enumerate(tokens):
             word = token.group().rstrip(_CLOSERS)
             if not word or word[-1] not in ".!?:;…":
                 continue
@@ -413,8 +422,15 @@ def sentences(text: str) -> list[str]:
                 word = word.lstrip("([\"'“‘")
                 lower = word.lower()
                 before_number = re.match(r"\d", line[token.end():].lstrip())
+                prev_lower = tokens[idx - 1].group().lstrip("([\"'“‘").lower() if idx > 0 else ""
+                next_lower = tokens[idx + 1].group().rstrip(_CLOSERS).lower() if idx + 1 < len(tokens) else ""
+                in_spaced = (
+                    (lower, next_lower) in _SPACED_ABBREVIATIONS
+                    or (prev_lower, lower) in _SPACED_ABBREVIATIONS
+                )
                 if (
                     lower in _ABBREVIATIONS
+                    or in_spaced
                     or (lower == "no." and before_number)
                     # A closing quote or bracket after the full stop ends the reference.
                     or (lower in _NUMBER_ABBREVIATIONS and before_number and token.group().endswith("."))
